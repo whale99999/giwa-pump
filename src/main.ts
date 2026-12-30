@@ -1,0 +1,467 @@
+import "./style.css";
+import {
+  AmmoraV4LaunchCurveClient,
+  assertAmmoraV4Config,
+  buildCreateAmmoraV4Launch,
+  classifyAmmoraV4ExactInputFill,
+  getAmmoraV4ConfigAtBlock,
+  getAmmoraV4PredictedLaunchAtBlock,
+  giwaSepoliaAutoRouteDeploymentCatalog,
+  planCreateAmmoraV4Config,
+  previewAmmoraLaunchFeeDistribution,
+  previewAmmoraPoolCreationFeeDistribution,
+  type AmmoraV4Config,
+} from "@ammora-protocol/sdk";
+import {
+  createPublicClient,
+  defineChain,
+  encodeFunctionData,
+  erc20Abi,
+  formatUnits,
+  http,
+  isAddress,
+  parseUnits,
+  type Address,
+  type Hex,
+} from "viem";
+
+/* ------------------------------------------------------------------ */
+/* Pinned deployment catalog (SDK 0.4.4) — no invented addresses.      */
+/* Docs guide pins SDK 0.4.3; this project pins 0.4.4 per operator.    */
+/* ------------------------------------------------------------------ */
+const catalog = giwaSepoliaAutoRouteDeploymentCatalog[91342];
+const LAUNCH = catalog.contracts.launch;
+if (!LAUNCH.configRegistry || !LAUNCH.factory || !LAUNCH.feePolicy)
+  throw new Error("Pinned SDK catalog is missing launch contracts for chain 91342.");
+const REGISTRY: Address = LAUNCH.configRegistry;
+const FACTORY: Address = LAUNCH.factory;
+const FEE_POLICY: Address = LAUNCH.feePolicy;
+const WETH = catalog.contracts.tokens.wrappedNative;
+const RPC_URL =
+  (import.meta.env.VITE_GIWA_RPC_URL as string | undefined) ||
+  catalog.chain.rpcUrls[0];
+
+const giwaSepolia = defineChain({
+  id: 91342,
+  name: "GIWA Sepolia",
+  nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+  rpcUrls: { default: { http: [RPC_URL] } },
+  blockExplorers: {
+    default: { name: "GIWA Sepolia Explorer", url: catalog.chain.blockExplorerUrl ?? "https://sepolia-explorer.giwa.io" },
+  },
+  testnet: true,
+});
+
+const publicClient = createPublicClient({ chain: giwaSepolia, transport: http(RPC_URL) });
+
+/* Fee finding (verified in SDK 0.4.4 source):
+   AmmoraV4Config.cliffFeeBps is validated by assertAmmoraV4Config to
+   25..9900 bps — there is no closed preset list in the SDK/catalog.
+   Preferred 1.5% = 150 bps is therefore SUPPORTED. The presets below are
+   UI shortcuts inside the SDK-supported range; the operator chooses, and
+   nothing is silently substituted. Protocol share is fixed by AMMORA_FEE_V1
+   (AMMORA_PROTOCOL_TRADING_FEE_SHARE_BPS = 2000, i.e. 20% of the trade fee). */
+const FEE_MIN_BPS = 25;
+const FEE_MAX_BPS = 9900;
+const FEE_PRESETS_BPS = [25, 50, 100, 125, 150, 200, 300, 500];
+const PREFERRED_FEE_BPS = 150; // 1.5%
+
+/* ------------------------------ wallet ------------------------------ */
+type Eip1193 = {
+  request: (args: { method: string; params?: unknown }) => Promise<unknown>;
+  on?: (event: string, cb: (...a: unknown[]) => void) => void;
+};
+const injected = () => (window as unknown as { ethereum?: Eip1193 }).ethereum;
+let account: Address | null = null;
+
+async function connectWallet(): Promise<Address> {
+  const eth = injected();
+  if (!eth) throw new Error("No injected EIP-1193 wallet found. Install MetaMask (or similar) and reload.");
+  const accounts = (await eth.request({ method: "eth_requestAccounts" })) as string[];
+  if (!accounts?.[0] || !isAddress(accounts[0])) throw new Error("Wallet returned no account.");
+  account = accounts[0];
+  await ensureChain();
+  return account;
+}
+
+async function ensureChain(): Promise<void> {
+  const eth = injected();
+  if (!eth) throw new Error("No injected wallet.");
+  const chainIdHex = (await eth.request({ method: "eth_chainId" })) as string;
+  if (parseInt(chainIdHex, 16) === 91342) return;
+  try {
+    await eth.request({ method: "wallet_switchEthereumChain", params: [{ chainId: "0x164ce" }] }); // 91342
+  } catch (err) {
+    const code = (err as { code?: number })?.code;
+    if (code !== 4902) throw err;
+    await eth.request({
+      method: "wallet_addEthereumChain",
+      params: [{
+        chainId: "0x164ce",
+        chainName: "GIWA Sepolia",
+        nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+        rpcUrls: [RPC_URL],
+        blockExplorerUrls: [catalog.chain.blockExplorerUrl],
+      }],
+    });
+  }
+}
+
+/* --------------------------- preview state --------------------------- */
+type PendingTx = { label: string; to: Address; data: Hex; value: bigint; details: string };
+let pending: PendingTx | null = null;
+
+const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+const val = (id: string) => ($(id) as HTMLInputElement).value.trim();
+const json = (v: unknown) =>
+  JSON.stringify(v, (_k, x) => (typeof x === "bigint" ? x.toString() : x), 2);
+const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
+
+function log(msg: string) {
+  const el = $("log");
+  el.textContent = `${new Date().toLocaleTimeString()}  ${msg}\n` + el.textContent;
+}
+
+async function showPreview(tx: PendingTx) {
+  pending = tx;
+  let gasLine = "gas estimate: connect wallet to estimate";
+  if (account) {
+    try {
+      const gas = await publicClient.estimateGas({ account, to: tx.to, data: tx.data, value: tx.value });
+      const gasPrice = await publicClient.getGasPrice();
+      gasLine = `gas estimate: ${gas} units ≈ ${formatUnits(gas * gasPrice, 18)} ETH (at current gas price)`;
+    } catch (e) {
+      gasLine = `gas estimate FAILED (tx may revert): ${(e as Error).message.slice(0, 300)}`;
+    }
+  }
+  $("preview").innerHTML = `
+    <h3>Transaction plan — preview only, nothing sent</h3>
+    <p><strong>${esc(tx.label)}</strong></p>
+    <pre>${esc(tx.details)}</pre>
+    <pre>to:    ${tx.to}
+value: ${tx.value} wei (${formatUnits(tx.value, 18)} ETH)
+data:  ${tx.data.slice(0, 66)}… (${(tx.data.length - 2) / 2} bytes)
+${esc(gasLine)}</pre>
+    <button id="confirmBtn">Confirm &amp; sign in wallet</button>
+    <button id="cancelBtn" class="ghost">Discard preview</button>`;
+  $("confirmBtn").onclick = confirmPending;
+  $("cancelBtn").onclick = () => { pending = null; $("preview").innerHTML = "<p>Preview discarded.</p>"; };
+  $("preview").scrollIntoView({ behavior: "smooth" });
+}
+
+async function confirmPending() {
+  if (!pending) return;
+  try {
+    if (!account) await connectWallet();
+    await ensureChain();
+    const eth = injected()!;
+    const hash = (await eth.request({
+      method: "eth_sendTransaction",
+      params: [{ from: account, to: pending.to, data: pending.data, value: `0x${pending.value.toString(16)}` }],
+    })) as string;
+    log(`Sent ${pending.label}: ${hash}`);
+    $("preview").innerHTML = `<p>✅ Sent. Tx: <a target="_blank" rel="noreferrer" href="${catalog.chain.blockExplorerUrl}/tx/${hash}">${hash}</a><br>
+      Wait for confirmation, then re-read state (configId / curve / graduation) before the next step.</p>`;
+    pending = null;
+  } catch (e) {
+    log(`Send failed/rejected: ${(e as Error).message}`);
+  }
+}
+
+/* ------------------------------ helpers ------------------------------ */
+async function headBlock(): Promise<bigint> {
+  return publicClient.getBlockNumber();
+}
+
+function curveClient(curve: Address) {
+  return new AmmoraV4LaunchCurveClient(publicClient, curve, {
+    launchFactory: FACTORY,
+    feePolicy: FEE_POLICY,
+  });
+}
+
+async function erc20Meta(token: Address) {
+  const [symbol, decimals] = await Promise.all([
+    publicClient.readContract({ address: token, abi: erc20Abi, functionName: "symbol" }).catch(() => "?"),
+    publicClient.readContract({ address: token, abi: erc20Abi, functionName: "decimals" }),
+  ]);
+  return { symbol: String(symbol), decimals: Number(decimals) };
+}
+
+function selectedFeeBps(): number {
+  const custom = val("feeCustom");
+  if (custom) {
+    const bps = Math.round(parseFloat(custom) * 100);
+    if (!Number.isFinite(bps) || bps < FEE_MIN_BPS || bps > FEE_MAX_BPS)
+      throw new Error(`Fee must be ${FEE_MIN_BPS / 100}%–${FEE_MAX_BPS / 100}% (SDK cliffFeeBps ${FEE_MIN_BPS}–${FEE_MAX_BPS}).`);
+    return bps;
+  }
+  const checked = document.querySelector<HTMLInputElement>('input[name="feePreset"]:checked');
+  return checked ? Number(checked.value) : PREFERRED_FEE_BPS;
+}
+
+/* --------------------------- 1. register config --------------------------- */
+async function previewRegisterConfig() {
+  if (!account) await connectWallet();
+  const templateId = BigInt(val("templateConfigId") || "1");
+  const feeBps = selectedFeeBps();
+  const partner = (val("partnerRecipient") || account!) as Address;
+  const leftover = (val("leftoverReceiver") || account!) as Address;
+  if (!isAddress(partner) || !isAddress(leftover)) throw new Error("Partner / leftover must be valid addresses.");
+
+  const block = await headBlock();
+  const snap = await getAmmoraV4ConfigAtBlock(publicClient, REGISTRY, templateId, block);
+  // Clone the reviewed on-chain template economics; override ONLY fee + recipients.
+  const config: AmmoraV4Config = {
+    ...snap.config,
+    cliffFeeBps: feeBps,
+    partnerRecipient: partner,
+    leftoverReceiver: leftover,
+    liquidityDistribution: { ...snap.config.liquidityDistribution, partner },
+  };
+  assertAmmoraV4Config(config, snap.segments);
+  const plan = await planCreateAmmoraV4Config(publicClient, REGISTRY, config, snap.segments, account!, account!);
+
+  await showPreview({
+    label: `Register GIWA PUMP launch Config (fee ${feeBps / 100}%)`,
+    to: plan.transaction.to,
+    data: plan.transaction.data,
+    value: plan.transaction.value ?? 0n,
+    details:
+`Template configId ${templateId} (enabled=${snap.enabled}, template cliffFeeBps=${snap.config.cliffFeeBps}) cloned at block ${block}.
+Overrides: cliffFeeBps ${snap.config.cliffFeeBps} -> ${feeBps} (${feeBps / 100}%), partnerRecipient=${partner}, leftoverReceiver=${leftover}, liquidityDistribution.partner=${partner}.
+All other economics (supply ${config.totalSupply}, decimals ${config.tokenDecimals}, quote ${config.quoteToken}, migrationQuoteThreshold ${config.migrationQuoteThreshold}, poolCreationFee ${config.poolCreationFee} wei, creatorShareOfNonProtocolBps ${config.creatorShareOfNonProtocolBps}) are inherited from the template — review the full JSON below before confirming.
+Simulated: expectedConfigId=${plan.expectedConfigId}, configHash=${plan.simulatedConfigHash}, feePolicy=${plan.feePolicy} (${plan.feePolicyVersion}).
+Expected fees: registration itself charges no protocol fee in the plan (value 0); future launches under this Config pay poolCreationFee ${config.poolCreationFee} wei each, split by previewAmmoraPoolCreationFeeDistribution = ${json(previewAmmoraPoolCreationFeeDistribution(config.poolCreationFee))}.
+Full config + segments:
+${json({ config, segments: snap.segments })}`,
+  });
+}
+
+/* --------------------------- 2. create token --------------------------- */
+async function previewCreateToken() {
+  if (!account) await connectWallet();
+  const configId = BigInt(val("launchConfigId"));
+  if (configId <= 0n) throw new Error("Enter a positive configId (from your registered Config receipt).");
+  const name = val("tokenName"), symbol = val("tokenSymbol"), metadataURI = val("metadataURI");
+  if (!name || !symbol) throw new Error("Token name and symbol are required.");
+
+  const block = await headBlock();
+  const snap = await getAmmoraV4ConfigAtBlock(publicClient, REGISTRY, configId, block);
+  if (!snap.enabled) throw new Error(`Config ${configId} is disabled on-chain; launches would revert.`);
+  const built = buildCreateAmmoraV4Launch(
+    { name, symbol, metadataURI, creatorMetadataURI: metadataURI, tokenDecimals: snap.config.tokenDecimals },
+    configId,
+    snap.config.poolCreationFee,
+  );
+  let predicted = "";
+  try {
+    const p = await getAmmoraV4PredictedLaunchAtBlock(publicClient, FACTORY, account!, configId, metadataURI, block);
+    predicted = `\nPredicted (nonce-sensitive, verify from receipt): token=${p.token} curve=${p.curve}`;
+  } catch { /* prediction is advisory only */ }
+
+  await showPreview({
+    label: `Create token ${symbol} under Config ${configId}`,
+    to: FACTORY,
+    data: built.data,
+    value: built.value,
+    details:
+`Config ${configId} at block ${block}: enabled, cliffFeeBps=${snap.config.cliffFeeBps} (${snap.config.cliffFeeBps / 100}%), tokenDecimals=${snap.config.tokenDecimals}, totalSupply=${snap.config.totalSupply}, quoteToken=${snap.config.quoteToken}.
+Creator = connected wallet ${account} (factory records caller as Creator).
+Expected fee: poolCreationFee ${built.value} wei (${formatUnits(built.value, 18)} ETH) sent as tx value; split ${json(previewAmmoraPoolCreationFeeDistribution(built.value))}.${predicted}`,
+  });
+}
+
+/* --------------------------- 3. trade curve --------------------------- */
+async function loadCurve() {
+  const curve = val("curveAddress") as Address;
+  if (!isAddress(curve)) throw new Error("Enter a valid curve address.");
+  const block = await headBlock();
+  const state = await curveClient(curve).getStateAtBlock(block);
+  const [base, quote] = await Promise.all([erc20Meta(state.baseToken), erc20Meta(state.quoteToken)]);
+  $("curveState").innerHTML = `<pre>${esc(json({
+    block: block.toString(), status: state.status, configId: state.configId.toString(),
+    baseToken: `${state.baseToken} (${base.symbol}, ${base.decimals}dp)`,
+    quoteToken: `${state.quoteToken} (${quote.symbol}, ${quote.decimals}dp)`,
+    creator: state.creator, currentFeeBps: state.currentFeeBps,
+    currentDynamicFeeBps: state.currentDynamicFeeBps,
+    baseReserve: state.baseReserve.toString(), quoteReserve: state.quoteReserve.toString(),
+    migrationQuoteThreshold: state.migrationQuoteThreshold.toString(),
+    canonicalPool: state.canonicalPool,
+  }))}</pre>
+  <p>Status: 0=inactive/pending, 1=trading, 2=ready to migrate, 3=migrated (verify against SDK state). Quote asset is the curve's ERC-20 (WETH on GIWA auto-route) — wrap ETH first if your balance is native-only; this app never wraps silently.</p>`;
+  return { curve, state, base, quote, block };
+}
+
+async function previewTrade(side: "buy" | "sell") {
+  if (!account) await connectWallet();
+  const { curve, state, base, quote } = await loadCurve();
+  const amountHuman = val("tradeAmount");
+  const slippageBps = Number(val("slippageBps") || "100");
+  const inMeta = side === "buy" ? quote : base;
+  const outMeta = side === "buy" ? base : quote;
+  const amountIn = parseUnits(amountHuman, inMeta.decimals);
+  if (amountIn <= 0n) throw new Error("Amount must be positive.");
+
+  const client = curveClient(curve);
+  const plan = await client.planSwapExactInput({
+    includedAmountIn: amountIn,
+    baseForQuote: side === "sell",
+    allowPartialFill: false,
+    slippageBps,
+    recipient: account!,
+    deadline: BigInt(Math.floor(Date.now() / 1000) + 600),
+  });
+  const fill = classifyAmmoraV4ExactInputFill(plan.quote, side === "sell");
+  if (fill.kind === "terminal-dust") throw new Error("Terminal-dust quote: this buy would return zero. Stop; use a smaller/final-fill amount with operator review.");
+  if (fill.kind === "partial" && side === "sell") throw new Error("Partial sell quote: reduce the amount and re-quote (partial execution stays disabled).");
+
+  // Fee split from the curve's own Config.
+  const snap = await getAmmoraV4ConfigAtBlock(publicClient, REGISTRY, state.configId, plan.quote.asOfBlock);
+  const split = previewAmmoraLaunchFeeDistribution(plan.quote.fee, snap.config.creatorShareOfNonProtocolBps, false);
+
+  const req = plan.approvalRequirement;
+  const allowance = await publicClient.readContract({
+    address: req.token, abi: erc20Abi, functionName: "allowance", args: [account!, req.spender],
+  });
+  const quoteText =
+`Quote at block ${plan.quote.asOfBlock} (fill=${fill.kind}):
+  in:  ${formatUnits(plan.quote.amountIn, inMeta.decimals)} ${inMeta.symbol} (consumed ${formatUnits(plan.quote.amountIn - plan.quote.amountLeft, inMeta.decimals)}, left ${formatUnits(plan.quote.amountLeft, inMeta.decimals)})
+  out: ~${formatUnits(plan.quote.amountOut, outMeta.decimals)} ${outMeta.symbol}, minimum ${formatUnits(plan.quote.minimumAmountOut, outMeta.decimals)} (slippage ${slippageBps} bps)
+  expected fee: ${plan.quote.fee} raw ${inMeta.symbol} units (curve fee ${state.currentFeeBps} bps + dynamic ${state.currentDynamicFeeBps} bps)
+  fee split (AMMORA_FEE_V1): protocol ${split.protocolFeeNet}, creator ${split.creatorFee}, partner ${split.partnerFee}, referral ${split.referralFee} (raw units)`;
+
+  if (allowance < req.amount) {
+    await showPreview({
+      label: `Approve ${inMeta.symbol} for curve (exact amount, step 1 of 2)`,
+      to: req.token,
+      data: encodeFunctionData({ abi: erc20Abi, functionName: "approve", args: [req.spender, req.amount] }),
+      value: 0n,
+      details: `${quoteText}\n\nAllowance ${allowance} < required ${req.amount}. This preview approves EXACTLY ${req.amount} raw units to spender ${req.spender}. After it confirms, re-quote the ${side} — prices may have moved.`,
+    });
+    return;
+  }
+  await showPreview({
+    label: `${side === "buy" ? "Buy" : "Sell"} on bonding curve ${curve}`,
+    to: plan.transaction.to,
+    data: plan.transaction.data,
+    value: plan.transaction.value ?? 0n,
+    details: quoteText,
+  });
+}
+
+/* --------------------------- 4. graduation --------------------------- */
+async function loadGraduation() {
+  const curve = val("curveAddress") as Address;
+  if (!isAddress(curve)) throw new Error("Enter a valid curve address.");
+  const block = await headBlock();
+  const client = curveClient(curve);
+  const [state, progress] = await Promise.all([
+    client.getStateAtBlock(block),
+    client.getMigrationProgressAtBlock(block),
+  ]);
+  $("gradState").innerHTML = `<pre>${esc(json({
+    block: block.toString(), status: state.status,
+    quoteReserve: state.quoteReserve.toString(),
+    migrationQuoteThreshold: state.migrationQuoteThreshold.toString(),
+    progressBps: progress.progressBps, ready: progress.ready, migrated: progress.migrated,
+    canonicalPool: progress.canonicalPool,
+  }))}</pre>
+  <p>${progress.migrated
+    ? "Migrated ✅ — trade on the canonical pool above, not the curve."
+    : progress.ready
+      ? "Ready to migrate: preview the separate permissionless migrate() transaction below."
+      : `Not graduated yet (${(progress.progressBps / 100).toFixed(2)}% of quote threshold). The final buy and migration are separate transactions.`}</p>`;
+  return { curve, state, progress, block };
+}
+
+async function previewMigrate() {
+  if (!account) await connectWallet();
+  const { curve, progress, block } = await loadGraduation();
+  if (progress.migrated) throw new Error("Already migrated.");
+  if (!progress.ready) throw new Error("Curve is not ReadyToMigrate yet.");
+  const plan = await curveClient(curve).planMigrateAtBlock(block);
+  await showPreview({
+    label: `Migrate curve ${curve} to liquidity pool`,
+    to: plan.transaction.to,
+    data: plan.transaction.data,
+    value: plan.transaction.value ?? 0n,
+    details: `Migration plan at block ${plan.asOfBlock}. Creates the canonical pool; verify canonicalPool + LP positions from the confirmed receipt before trading there. Protocol liquidity-migration fee is 20 bps (AMMORA_PROTOCOL_LIQUIDITY_MIGRATION_FEE_BPS), taken inside the migration accounting.`,
+  });
+}
+
+/* ------------------------------ UI ------------------------------ */
+document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
+<header>
+  <h1>🚀 GIWA PUMP</h1>
+  <p>Token launchpad on <strong>GIWA Sepolia (chain 91342)</strong> · Ammora SDK <code>0.4.4</code> · preview-first: nothing is signed until you confirm the plan.</p>
+  <button id="connectBtn">Connect wallet</button> <span id="account"></span>
+  <pre class="catalog">Pinned catalog (giwaSepoliaAutoRouteDeploymentCatalog[91342], slot ${catalog.slot}):
+Registry ${REGISTRY}
+LaunchFactory ${FACTORY}
+FeePolicy ${FEE_POLICY}
+WETH ${WETH}
+RPC ${RPC_URL}</pre>
+</header>
+
+<section>
+  <h2>1 · Register launch Config (operator)</h2>
+  <p>Clones a reviewed on-chain template Config and overrides only the trade fee + recipients.
+     SDK-supported <code>cliffFeeBps</code> range is <strong>${FEE_MIN_BPS}–${FEE_MAX_BPS} bps (${FEE_MIN_BPS / 100}%–${FEE_MAX_BPS / 100}%)</strong> — no closed preset list exists in SDK 0.4.4,
+     so the preferred <strong>1.5% (150 bps) is supported</strong> and pre-selected. Pick a preset or enter a custom fee; nothing is substituted silently.
+     Protocol takes a fixed 20% share of the trade fee (AMMORA_FEE_V1); the rest splits creator/partner per the Config.</p>
+  <div class="presets">${FEE_PRESETS_BPS.map((b) => `<label><input type="radio" name="feePreset" value="${b}" ${b === PREFERRED_FEE_BPS ? "checked" : ""}> ${b / 100}%</label>`).join("")}</div>
+  <label>Custom fee % (overrides preset) <input id="feeCustom" placeholder="e.g. 1.5"></label>
+  <label>Template configId <input id="templateConfigId" value="1"></label>
+  <label>Partner fee recipient <input id="partnerRecipient" placeholder="defaults to connected wallet"></label>
+  <label>Leftover receiver <input id="leftoverReceiver" placeholder="defaults to connected wallet"></label>
+  <button id="registerBtn">Preview Config registration</button>
+</section>
+
+<section>
+  <h2>2 · Create token (creator)</h2>
+  <label>configId <input id="launchConfigId" placeholder="your registered Config ID"></label>
+  <label>Name <input id="tokenName" placeholder="My Token"></label>
+  <label>Symbol <input id="tokenSymbol" placeholder="MTK"></label>
+  <label>Metadata URI <input id="metadataURI" placeholder="ipfs://… or https://…"></label>
+  <button id="createBtn">Preview token creation</button>
+</section>
+
+<section>
+  <h2>3 · Bonding-curve trade</h2>
+  <label>Curve address <input id="curveAddress" placeholder="0x… (from launch receipt)"></label>
+  <button id="loadCurveBtn" class="ghost">Load curve state</button>
+  <div id="curveState"></div>
+  <label>Amount (human units of input token) <input id="tradeAmount" placeholder="0.01"></label>
+  <label>Slippage bps <input id="slippageBps" value="100"></label>
+  <button id="buyBtn">Quote &amp; preview buy (quote → token)</button>
+  <button id="sellBtn">Quote &amp; preview sell (token → quote)</button>
+  <p class="note">Trades settle in the curve's quote ERC-20 (WETH). If you only hold native ETH, wrap it in a separate reviewed transaction first — this app never wraps or approves silently; approvals are exact-amount previews.</p>
+</section>
+
+<section>
+  <h2>4 · Graduation</h2>
+  <button id="gradBtn" class="ghost">Check graduation (uses curve address above)</button>
+  <div id="gradState"></div>
+  <button id="migrateBtn">Preview migration</button>
+</section>
+
+<section id="preview"><p>No transaction preview yet.</p></section>
+<section><h2>Log</h2><pre id="log"></pre></section>`;
+
+const wrap = (fn: () => Promise<unknown>) => async () => {
+  try { await fn(); } catch (e) { log(`Error: ${(e as Error).message}`); alert((e as Error).message); }
+};
+$("connectBtn").onclick = wrap(async () => {
+  const a = await connectWallet();
+  $("account").textContent = `Connected: ${a}`;
+  log(`Connected ${a} on GIWA Sepolia`);
+});
+$("registerBtn").onclick = wrap(previewRegisterConfig);
+$("createBtn").onclick = wrap(previewCreateToken);
+$("loadCurveBtn").onclick = wrap(loadCurve);
+$("buyBtn").onclick = wrap(() => previewTrade("buy"));
+$("sellBtn").onclick = wrap(() => previewTrade("sell"));
+$("gradBtn").onclick = wrap(loadGraduation);
+$("migrateBtn").onclick = wrap(previewMigrate);
+log("GIWA PUMP ready. Connect a wallet with GIWA Sepolia test ETH to begin.");
