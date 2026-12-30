@@ -70,17 +70,84 @@ const PREFERRED_FEE_BPS = 150; // 1.5%
 type Eip1193 = {
   request: (args: { method: string; params?: unknown }) => Promise<unknown>;
   on?: (event: string, cb: (...a: unknown[]) => void) => void;
+  isRabby?: boolean; isBraveWallet?: boolean; isMetaMask?: boolean;
+  providers?: Eip1193[];
 };
-const injected = () => (window as unknown as { ethereum?: Eip1193 }).ethereum;
+type WalletCandidate = { name: string; rdns?: string; icon?: string; provider: Eip1193 };
+
+/* EIP-6963 multi-wallet discovery: Rabby / Brave / MetaMask announce
+   themselves here even when window.ethereum is missing or hijacked by
+   another wallet (common on mobile). Fall back to window.ethereum. */
+const discovered = new Map<string, WalletCandidate>();
+window.addEventListener("eip6963:announceProvider", (e) => {
+  const d = (e as CustomEvent).detail as
+    { info?: { uuid?: string; name?: string; icon?: string; rdns?: string }; provider?: Eip1193 } | undefined;
+  if (d?.provider && d.info?.uuid)
+    discovered.set(d.info.uuid, { name: d.info.name || "Wallet", rdns: d.info.rdns, icon: d.info.icon, provider: d.provider });
+});
+const requestProviders = () => window.dispatchEvent(new Event("eip6963:requestProvider"));
+requestProviders();
+
+let selected: WalletCandidate | null = null;
+const injected = (): Eip1193 | undefined =>
+  selected?.provider ?? (window as unknown as { ethereum?: Eip1193 }).ethereum;
 let account: Address | null = null;
 
+function walletCandidates(): WalletCandidate[] {
+  const out: WalletCandidate[] = [...discovered.values()];
+  const seen = new Set(out.map((c) => c.provider));
+  const eth = (window as unknown as { ethereum?: Eip1193 }).ethereum;
+  const legacy = eth?.providers?.length ? eth.providers : eth ? [eth] : [];
+  for (const provider of legacy) {
+    if (seen.has(provider)) continue;
+    seen.add(provider);
+    const name = provider.isRabby ? "Rabby" : provider.isBraveWallet ? "Brave Wallet"
+      : provider.isMetaMask ? "MetaMask" : "Injected wallet";
+    out.push({ name, provider });
+  }
+  return out;
+}
+
+async function discoverWallets(): Promise<WalletCandidate[]> {
+  requestProviders();
+  await new Promise((r) => setTimeout(r, 350)); // let wallets announce
+  return walletCandidates();
+}
+
+function showNoWalletHelp() {
+  const el = document.getElementById("walletHelp");
+  if (el) el.style.display = "block";
+}
+
+function pickWallet(candidates: WalletCandidate[]): Promise<WalletCandidate> {
+  return new Promise((resolve) => {
+    const box = document.getElementById("walletPicker")!;
+    box.innerHTML = "<p><strong>Choose wallet:</strong></p>";
+    for (const c of candidates) {
+      const b = document.createElement("button");
+      b.className = "ghost";
+      b.textContent = c.name;
+      b.onclick = () => { box.innerHTML = ""; resolve(c); };
+      box.appendChild(b);
+    }
+    box.scrollIntoView({ behavior: "smooth", block: "center" });
+  });
+}
+
 async function connectWallet(): Promise<Address> {
-  const eth = injected();
-  if (!eth) throw new Error("No injected EIP-1193 wallet found. Install MetaMask (or similar) and reload.");
+  const candidates = await discoverWallets();
+  if (!candidates.length) {
+    showNoWalletHelp();
+    throw new Error("No wallet found in this browser. Open this page inside the Rabby or Brave wallet browser (Brave Wallet must be enabled in Brave settings), or use the Open in MetaMask button below. A downloaded file (file://) or plain Chrome cannot connect.");
+  }
+  selected = candidates.length === 1 ? candidates[0] : await pickWallet(candidates);
+  const eth = selected.provider;
   const accounts = (await eth.request({ method: "eth_requestAccounts" })) as string[];
   if (!accounts?.[0] || !isAddress(accounts[0])) throw new Error("Wallet returned no account.");
   account = accounts[0];
   await ensureChain();
+  const label = document.getElementById("account");
+  if (label) label.textContent = `Connected: ${account} (${selected.name})`;
   return account;
 }
 
@@ -396,6 +463,14 @@ document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
   <h1>🚀 GIWA PUMP</h1>
   <p>Token launchpad on <strong>GIWA Sepolia (chain 91342)</strong> · Ammora SDK <code>0.4.4</code> · preview-first: nothing is signed until you confirm the plan.</p>
   <button id="connectBtn">Connect wallet</button> <span id="account"></span>
+  <div id="walletPicker"></div>
+  <div id="walletHelp" style="display:none">
+    <p class="note"><strong>No wallet detected in this browser.</strong> Wallets only inject into their own in-app browser (or a desktop extension) — a downloaded file or plain Chrome cannot connect. Open the https link inside your wallet:</p>
+    <p class="note">• <strong>Rabby:</strong> open the Rabby app → browser/dapp tab → paste <code>https://whale99999.github.io/giwa-pump/</code><br>
+    • <strong>Brave:</strong> enable Brave Wallet first (Brave menu → Wallet / Settings → Web3), then reload this page in Brave and tap Connect.<br>
+    • <strong>MetaMask:</strong> use the button below.</p>
+    <a href="https://metamask.app.link/dapp/whale99999.github.io/giwa-pump/"><button type="button">Open in MetaMask</button></a>
+  </div>
   <pre class="catalog">Pinned catalog (giwaSepoliaAutoRouteDeploymentCatalog[91342], slot ${catalog.slot}):
 Registry ${REGISTRY}
 LaunchFactory ${FACTORY}
@@ -465,3 +540,4 @@ $("sellBtn").onclick = wrap(() => previewTrade("sell"));
 $("gradBtn").onclick = wrap(loadGraduation);
 $("migrateBtn").onclick = wrap(previewMigrate);
 log("GIWA PUMP ready. Connect a wallet with GIWA Sepolia test ETH to begin.");
+discoverWallets().then((c) => { if (!c.length) showNoWalletHelp(); });
