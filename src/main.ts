@@ -7,6 +7,7 @@ import {
   getAmmoraV4ConfigAtBlock,
   getAmmoraV4PredictedLaunchAtBlock,
   giwaSepoliaAutoRouteDeploymentCatalog,
+  parseAmmoraV4ConfigCreatedReceipt,
   planCreateAmmoraV4Config,
   previewAmmoraLaunchFeeDistribution,
   previewAmmoraPoolCreationFeeDistribution,
@@ -175,7 +176,8 @@ async function ensureChain(): Promise<void> {
 }
 
 /* --------------------------- preview state --------------------------- */
-type PendingTx = { label: string; to: Address; data: Hex; value: bigint; details: string };
+type PendingTx = { label: string; to: Address; data: Hex; value: bigint; details: string;
+  onConfirmed?: (hash: Hex) => Promise<string | void> };
 let pending: PendingTx | null = null;
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -187,6 +189,16 @@ const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&l
 function log(msg: string) {
   const el = $("log");
   el.textContent = `${new Date().toLocaleTimeString()}  ${msg}\n` + el.textContent;
+}
+
+const CONFIG_ID_KEY = "giwa-pump:configId";
+function saveConfigId(id: string) {
+  try { localStorage.setItem(CONFIG_ID_KEY, id); } catch { /* private mode */ }
+  const input = document.getElementById("launchConfigId") as HTMLInputElement | null;
+  if (input) input.value = id;
+}
+function savedConfigId(): string {
+  try { return localStorage.getItem(CONFIG_ID_KEY) ?? ""; } catch { return ""; }
 }
 
 async function showPreview(tx: PendingTx) {
@@ -226,10 +238,16 @@ async function confirmPending() {
       method: "eth_sendTransaction",
       params: [{ from: account, to: pending.to, data: pending.data, value: `0x${pending.value.toString(16)}` }],
     })) as string;
-    log(`Sent ${pending.label}: ${hash}`);
-    $("preview").innerHTML = `<p>✅ Sent. Tx: <a target="_blank" rel="noreferrer" href="${catalog.chain.blockExplorerUrl}/tx/${hash}">${hash}</a><br>
-      Wait for confirmation, then re-read state (configId / curve / graduation) before the next step.</p>`;
+    const sent = pending;
+    log(`Sent ${sent.label}: ${hash}`);
+    $("preview").innerHTML = `<p>⏳ Sent, waiting for confirmation… Tx: <a target="_blank" rel="noreferrer" href="${catalog.chain.blockExplorerUrl}/tx/${hash}">${hash}</a></p>`;
     pending = null;
+    const receipt = await publicClient.waitForTransactionReceipt({ hash: hash as Hex });
+    if (receipt.status !== "success") throw new Error(`Transaction reverted on-chain (block ${receipt.blockNumber}).`);
+    let extra = "";
+    if (sent.onConfirmed) extra = (await sent.onConfirmed(hash as Hex)) ?? "";
+    log(`Confirmed ${sent.label} at block ${receipt.blockNumber}. ${extra}`);
+    $("preview").innerHTML = `<p>✅ Confirmed (block ${receipt.blockNumber}). Tx: <a target="_blank" rel="noreferrer" href="${catalog.chain.blockExplorerUrl}/tx/${hash}">${hash}</a>${extra ? `<br>${esc(extra)}` : ""}</p>`;
   } catch (e) {
     log(`Send failed/rejected: ${(e as Error).message}`);
   }
@@ -302,6 +320,17 @@ Simulated: expectedConfigId=${plan.expectedConfigId}, configHash=${plan.simulate
 Expected fees: registration itself charges no protocol fee in the plan (value 0); future launches under this Config pay poolCreationFee ${config.poolCreationFee} wei each, split by previewAmmoraPoolCreationFeeDistribution = ${json(previewAmmoraPoolCreationFeeDistribution(config.poolCreationFee))}.
 Full config + segments:
 ${json({ config, segments: snap.segments })}`,
+    onConfirmed: async (hash) => {
+      // Final identity comes from the ConfigCreatedV4 receipt event;
+      // expectedConfigId is only the optimistic simulation value.
+      let configId = plan.expectedConfigId;
+      try {
+        const receipt = await publicClient.getTransactionReceipt({ hash });
+        configId = parseAmmoraV4ConfigCreatedReceipt(receipt, REGISTRY).configId;
+      } catch { /* fall back to expectedConfigId */ }
+      saveConfigId(configId.toString());
+      return `configId ${configId} auto-filled into Step 2 below (saved on this device). Next: check Name/Symbol, then "Preview token creation".`;
+    },
   });
 }
 
@@ -481,6 +510,7 @@ RPC ${RPC_URL}</pre>
 
 <section>
   <h2>1 · Register launch Config (operator)</h2>
+  <p class="note"><strong>How:</strong> tap <em>Preview Config registration</em> → review the plan → <em>Confirm &amp; sign in wallet</em>. After it confirms, your new <strong>configId is auto-filled into Step 2</strong> and saved on this phone — no need to copy anything.</p>
   <p>Clones a reviewed on-chain template Config and overrides only the trade fee + recipients.
      SDK-supported <code>cliffFeeBps</code> range is <strong>${FEE_MIN_BPS}–${FEE_MAX_BPS} bps (${FEE_MIN_BPS / 100}%–${FEE_MAX_BPS / 100}%)</strong> — no closed preset list exists in SDK 0.4.4,
      so the preferred <strong>1.5% (150 bps) is supported</strong> and pre-selected. Pick a preset or enter a custom fee; nothing is substituted silently.
@@ -495,10 +525,11 @@ RPC ${RPC_URL}</pre>
 
 <section>
   <h2>2 · Create token (creator)</h2>
-  <label>configId <input id="launchConfigId" placeholder="your registered Config ID"></label>
-  <label>Name <input id="tokenName" placeholder="My Token"></label>
-  <label>Symbol <input id="tokenSymbol" placeholder="MTK"></label>
-  <label>Metadata URI <input id="metadataURI" placeholder="ipfs://… or https://…"></label>
+  <p class="note"><strong>How:</strong> configId fills in automatically after Step 1 confirms (or type a registered one — it is saved on this phone). Name/Symbol/Metadata are pre-filled; edit if you like. Then tap <em>Preview token creation</em> → review → <em>Confirm &amp; sign in wallet</em>.</p>
+  <label>configId <input id="launchConfigId" inputmode="numeric" placeholder="auto-filled after Step 1 confirms"></label>
+  <label>Name <input id="tokenName" value="GIWA PUMP"></label>
+  <label>Symbol <input id="tokenSymbol" value="PUMP"></label>
+  <label>Metadata URI <input id="metadataURI" value="https://whale99999.github.io/giwa-pump/"></label>
   <button id="createBtn">Preview token creation</button>
 </section>
 
@@ -539,5 +570,8 @@ $("buyBtn").onclick = wrap(() => previewTrade("buy"));
 $("sellBtn").onclick = wrap(() => previewTrade("sell"));
 $("gradBtn").onclick = wrap(loadGraduation);
 $("migrateBtn").onclick = wrap(previewMigrate);
+const configIdInput = $("launchConfigId") as HTMLInputElement;
+if (savedConfigId()) configIdInput.value = savedConfigId();
+configIdInput.addEventListener("input", () => saveConfigId(configIdInput.value.trim()));
 log("GIWA PUMP ready. Connect a wallet with GIWA Sepolia test ETH to begin.");
 discoverWallets().then((c) => { if (!c.length) showNoWalletHelp(); });
