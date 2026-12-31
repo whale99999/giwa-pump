@@ -37,7 +37,15 @@ if (!LAUNCH.configRegistry || !LAUNCH.factory || !LAUNCH.feePolicy)
 const REGISTRY: Address = LAUNCH.configRegistry;
 const FACTORY: Address = LAUNCH.factory;
 const FEE_POLICY: Address = LAUNCH.feePolicy;
-const WETH = catalog.contracts.tokens.wrappedNative;
+const WETH: Address = "0x4200000000000000000000000000000000000006";
+if (catalog.contracts.tokens.wrappedNative.toLowerCase() !== WETH.toLowerCase())
+  throw new Error("Pinned catalog WETH does not match expected GIWA Sepolia WETH.");
+const wethAbi = [
+  { name: "deposit", type: "function", stateMutability: "payable", inputs: [], outputs: [] },
+  { name: "withdraw", type: "function", stateMutability: "nonpayable", inputs: [{ name: "wad", type: "uint256" }], outputs: [] },
+  { name: "balanceOf", type: "function", stateMutability: "view", inputs: [{ name: "account", type: "address" }], outputs: [{ type: "uint256" }] },
+  { name: "decimals", type: "function", stateMutability: "view", inputs: [], outputs: [{ type: "uint8" }] },
+] as const;
 const RPC_URL =
   (import.meta.env.VITE_GIWA_RPC_URL as string | undefined) ||
   catalog.chain.rpcUrls[0];
@@ -446,6 +454,52 @@ async function previewTrade(side: "buy" | "sell") {
   });
 }
 
+
+/* --------------------------- 3b. wrap / unwrap --------------------------- */
+async function refreshWethBalance(): Promise<string> {
+  const el = document.getElementById("wethBalance");
+  if (!account) { if (el) el.textContent = "WETH balance: connect wallet to view"; return ""; }
+  const [bal, dec] = await Promise.all([
+    publicClient.readContract({ address: WETH, abi: wethAbi, functionName: "balanceOf", args: [account] }),
+    publicClient.readContract({ address: WETH, abi: wethAbi, functionName: "decimals" }),
+  ]);
+  const text = `${formatUnits(bal, Number(dec))} WETH`;
+  if (el) el.textContent = `WETH balance (${account}): ${text}`;
+  return text;
+}
+
+async function previewWrap() {
+  if (!account) await connectWallet();
+  const amountHuman = val("wrapAmount") || "0.01";
+  const amount = parseUnits(amountHuman, 18);
+  if (amount <= 0n) throw new Error("Wrap amount must be positive.");
+  const bal = await refreshWethBalance();
+  await showPreview({
+    label: `Wrap ${amountHuman} ETH to WETH`,
+    to: WETH,
+    data: encodeFunctionData({ abi: wethAbi, functionName: "deposit" }),
+    value: amount,
+    details: `Wrap preview: send ${amountHuman} ETH (${amount} wei) to WETH ${WETH} deposit().\nYou receive ${amountHuman} WETH (1:1). Current ${bal}.\nNothing is sent until you tap Confirm & sign in wallet.`,
+    onConfirmed: async () => `Wrapped ${amountHuman} ETH. New WETH balance: ${await refreshWethBalance()}. Next: Quote & preview buy.`,
+  });
+}
+
+async function previewUnwrap() {
+  if (!account) await connectWallet();
+  const amountHuman = val("wrapAmount") || "0.01";
+  const amount = parseUnits(amountHuman, 18);
+  if (amount <= 0n) throw new Error("Unwrap amount must be positive.");
+  const bal = await refreshWethBalance();
+  await showPreview({
+    label: `Unwrap ${amountHuman} WETH to ETH`,
+    to: WETH,
+    data: encodeFunctionData({ abi: wethAbi, functionName: "withdraw", args: [amount] }),
+    value: 0n,
+    details: `Unwrap preview: call WETH ${WETH} withdraw(${amount}) = ${amountHuman} WETH.\nYou receive ${amountHuman} ETH (1:1). Current ${bal}.\nNothing is sent until you tap Confirm & sign in wallet.`,
+    onConfirmed: async () => `Unwrapped ${amountHuman} WETH. New WETH balance: ${await refreshWethBalance()}.`,
+  });
+}
+
 /* --------------------------- 4. graduation --------------------------- */
 async function loadGraduation() {
   const curve = val("curveAddress") as Address;
@@ -535,6 +589,13 @@ RPC ${RPC_URL}</pre>
 
 <section>
   <h2>3 · Bonding-curve trade</h2>
+  <h3>Wrap ETH → WETH (needed for buys)</h3>
+  <p class="note">Buys settle in WETH, not native ETH. Wrap here first: enter amount → tap <em>Wrap ETH to WETH</em> → review preview → <em>Confirm &amp; sign in wallet</em>. Unwrap converts WETH back to ETH 1:1.</p>
+  <label>Wrap / unwrap amount (ETH) <input id="wrapAmount" value="0.01" inputmode="decimal"></label>
+  <p id="wethBalance">WETH balance: connect wallet to view</p>
+  <button id="wrapBtn">Wrap ETH to WETH</button>
+  <button id="unwrapBtn" class="ghost">Unwrap WETH to ETH</button>
+  <button id="wethBalBtn" class="ghost">Refresh WETH balance</button>
   <label>Curve address <input id="curveAddress" placeholder="0x… (from launch receipt)"></label>
   <button id="loadCurveBtn" class="ghost">Load curve state</button>
   <div id="curveState"></div>
@@ -542,7 +603,7 @@ RPC ${RPC_URL}</pre>
   <label>Slippage bps <input id="slippageBps" value="100"></label>
   <button id="buyBtn">Quote &amp; preview buy (quote → token)</button>
   <button id="sellBtn">Quote &amp; preview sell (token → quote)</button>
-  <p class="note">Trades settle in the curve's quote ERC-20 (WETH). If you only hold native ETH, wrap it in a separate reviewed transaction first — this app never wraps or approves silently; approvals are exact-amount previews.</p>
+  <p class="note">Trades settle in the curve's quote ERC-20 (WETH). If you only hold native ETH, wrap it with the Wrap ETH to WETH preview above first — this app never wraps or approves silently; approvals are exact-amount previews.</p>
 </section>
 
 <section>
@@ -562,10 +623,14 @@ $("connectBtn").onclick = wrap(async () => {
   const a = await connectWallet();
   $("account").textContent = `Connected: ${a}`;
   log(`Connected ${a} on GIWA Sepolia`);
+  await refreshWethBalance().catch(() => {});
 });
 $("registerBtn").onclick = wrap(previewRegisterConfig);
 $("createBtn").onclick = wrap(previewCreateToken);
 $("loadCurveBtn").onclick = wrap(loadCurve);
+$("wrapBtn").onclick = wrap(previewWrap);
+$("unwrapBtn").onclick = wrap(previewUnwrap);
+$("wethBalBtn").onclick = wrap(async () => { if (!account) await connectWallet(); await refreshWethBalance(); });
 $("buyBtn").onclick = wrap(() => previewTrade("buy"));
 $("sellBtn").onclick = wrap(() => previewTrade("sell"));
 $("gradBtn").onclick = wrap(loadGraduation);
